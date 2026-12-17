@@ -17,7 +17,7 @@ IS_WIN = sys.platform.startswith("win")
 IS_MAC = sys.platform == "darwin"
 
 # Numéro de version : à augmenter à chaque nouvelle version, en même temps que la clé "relais" de version.json
-VERSION = "1.1"
+VERSION = "1.2"
 PORT = 8766
 DONATION_URL = "https://educlan.org/adhesion"
 SCHOOLBOT_URL = "https://schoolbot.be"
@@ -75,7 +75,7 @@ PRESETS = {
             "matricule": ("matricule", "matric", "numero national", "nis", "identification number", "student number", "code student"),
             "email": ("email", "e mail", "adresse email", "courriel", "mail"),
             "classe": ("classe", "class", "groupe", "section", "klasse"),
-            "naissance": ("date de naissance", "birth date", "birthday", "geboortedatum", "naissance"),
+            "naissance": ("date de naissance", "datenaiss", "birth date", "birthday", "geboortedatum", "naissance"),
             "regime": ("regime", "type", "statut", "regime scol"),
             "etablissement": ("etablissement", "ecole", "school", "implantation"),
         },
@@ -358,7 +358,7 @@ def build_csv(headers, rows, mapping, preset):
 PROECO_FOLDERS = ("ProEco", "ProEcoF", "ProEco4", "PROECO", "Infodidac\\ProEco")
 FB_PORT = 3050
 FB_MAX_ROWS = 50000
-DB = {"con": None, "dsn": "", "user": "", "tables": []}
+DB = {"con": None, "dsn": "", "user": "", "tables": [], "demo": False}
 DB_LOCK = threading.Lock()
 
 isc_dpb_version1, isc_dpb_user_name, isc_dpb_password, isc_dpb_lc_ctype = 1, 28, 29, 48
@@ -633,6 +633,55 @@ def schema_report(dsn, user, tables):
     return "\r\n".join(lines)
 
 
+# ---------- Démonstration : une école inventée, pour montrer le relais sans aucun code d'accès ----------
+DEMO_SCHOOL = "École fictive des Tilleuls"
+DEMO = {
+    "ETUD": {"preset": "eleves", "headers": ["MATRIC", "NOM", "PRENOM", "CLASSE", "DATENAISS", "REGIME"], "rows": [
+        ["D0001", "Lambert", "Zoé", "1A", "12/03/2014", "Externe"],
+        ["D0002", "Dubois", "Noah", "1A", "27/08/2014", "Demi-pensionnaire"],
+        ["D0003", "Peeters", "Élise", "1A", "05/11/2014", "Externe"],
+        ["D0004", "Renard", "Hugo", "1B", "19/01/2014", "Externe"],
+        ["D0005", "Maes", "Inès", "1B", "30/06/2014", "Demi-pensionnaire"],
+        ["D0006", "Lejeune", "Théo", "1B", "08/09/2014", "Externe"],
+        ["D0007", "Claes", "Léa", "2A", "14/02/2013", "Externe"],
+        ["D0008", "Simon", "Adam", "2A", "22/05/2013", "Demi-pensionnaire"],
+        ["D0009", "Dupont", "Maëlle", "2A", "03/10/2013", "Externe"],
+        ["D0010", "Willems", "Sacha", "2B", "17/04/2013", "Externe"],
+        ["D0011", "Marchal", "Chloé", "2B", "09/12/2013", "Demi-pensionnaire"],
+        ["D0012", "Noël", "Gabriel", "2B", "25/07/2013", "Externe"]]},
+    "PERSONNEL": {"preset": "enseignants", "headers": ["MATRIC", "NOM", "PRENOM", "FONCTION", "COURS", "CLASSE"], "rows": [
+        ["P001", "Fontaine", "Claire", "Titulaire", "Français", "1A"],
+        ["P002", "Jacobs", "Marc", "Titulaire", "Mathématiques", "1B"],
+        ["P003", "Henry", "Sophie", "Titulaire", "Sciences", "2A"],
+        ["P004", "Collard", "Julien", "Titulaire", "Histoire", "2B"],
+        ["P005", "Vermeulen", "Anne", "Enseignante", "Néerlandais", "1A"],
+        ["P006", "Gérard", "Paul", "Enseignant", "Éducation physique", "2A"]]},
+    "CLASSES": {"preset": "classes", "headers": ["CLASSE", "ANNEE", "TITULAIRE", "LOCAL"], "rows": [
+        ["1A", "1", "Fontaine Claire", "101"], ["1B", "1", "Jacobs Marc", "102"],
+        ["2A", "2", "Henry Sophie", "201"], ["2B", "2", "Collard Julien", "202"]]},
+}
+
+
+def demo_start():
+    """Charge l'école inventée à la place d'une base ProEco. Aucune base réelle n'est ouverte."""
+    with DB_LOCK:
+        if DB["con"]:
+            DB["con"].close()
+        tables = [{"name": k, "rows": len(t["rows"]),
+                   "columns": [{"name": h, "type": "texte"} for h in t["headers"]]} for k, t in DEMO.items()]
+        DB.update(con=None, dsn="DEMONSTRATION.FDB", user="démonstration", tables=tables, demo=True)
+    return {"school": DEMO_SCHOOL, "dsn": DB["dsn"], "user": DB["user"],
+            "tables": [{"name": t["name"], "columns": len(t["columns"]), "rows": t["rows"]} for t in tables]}
+
+
+def demo_stop():
+    with DB_LOCK:
+        if DB["demo"]:
+            DB.update(dsn="", user="", tables=[], demo=False)
+    TABLE.update(name="", headers=[], rows=[], mapping=[])
+    return {"ok": True}
+
+
 def db_connect(dsn, licence, password, lib_path=None):
     """Ouvre la base avec le compte de lecture de la licence. Le mot de passe n'est jamais enregistré."""
     dsn = (dsn or "").strip()
@@ -651,13 +700,15 @@ def db_connect(dsn, licence, password, lib_path=None):
         except Exception:
             con.close()
             raise
-        DB.update(con=con, dsn=dsn, user=user, tables=tables)
+        DB.update(con=con, dsn=dsn, user=user, tables=tables, demo=False)
     return {"dsn": dsn, "user": user,
             "tables": [{"name": t["name"], "columns": len(t["columns"]), "rows": t["rows"]} for t in tables]}
 
 
 def db_table(name):
     """Lit une table entière. Le nom doit être l'un de ceux du plan de la base."""
+    if DB["demo"] and name in DEMO:
+        return list(DEMO[name]["headers"]), [list(r) for r in DEMO[name]["rows"]]
     if not DB["con"]:
         raise RuntimeError("Connectez-vous d'abord à la base ProEco.")
     t = next((t for t in DB["tables"] if t["name"] == name), None)
@@ -783,6 +834,12 @@ select:focus{outline:2px solid rgba(37,99,235,.35);border-color:var(--ac)}
 .dbform input:focus{outline:2px solid rgba(37,99,235,.35);border-color:var(--ac)}
 #dbbody button{padding:5px 12px;font-size:13px}
 @media(max-width:800px){.dbform{grid-template-columns:1fr}}
+.proofs{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;margin-top:14px}
+.proofs div{padding:14px 16px;border-radius:14px;background:#f1f8f3;border:1px solid #cfe6d6}
+.proofs b{display:block;color:#14532d}.proofs span{font-size:13px;color:var(--mut)}
+#demobar{margin-bottom:18px;padding:10px 16px;border-radius:14px;background:#fff7e6;border:1px solid #f3c56b;font-size:14px;display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+#demobar[hidden]{display:none}#demobar button{margin-left:auto;padding:5px 12px;font-size:13px}
+.stat.safe{background:#f1f8f3;border-color:#cfe6d6}.stat.safe b{color:#14532d}
 .stats{display:flex;flex-wrap:wrap;gap:10px;margin-bottom:12px}
 .stat{flex:1;min-width:130px;padding:12px 14px;border-radius:14px;background:#fbfaf7;border:1px solid var(--bd)}
 .stat b{display:block;font-size:22px}.stat span{color:var(--mut);font-size:12px}
@@ -799,6 +856,15 @@ select:focus{outline:2px solid rgba(37,99,235,.35);border-color:var(--ac)}
 <button class="donate" onclick="donate()">♥ Faire un don</button><button class="g" onclick="schoolbot()">SchoolBot.be</button></header>
 <div id="upd"></div>
 <main>
+<div id="demobar" hidden><b>Démonstration</b> — école inventée, aucun élève ni enseignant réel. <button class="g" onclick="demoStop()">Quitter la démonstration</button></div>
+<section class="panel"><div class="label">PROECO RESTE VOTRE LOGICIEL OFFICIEL</div>
+<h2>Utilisez SchoolBot sans rien changer à ProEco</h2>
+<div class="proofs">
+<div><b>ProEco n'est jamais modifié</b><span>Le relais ne fait que lire. Vos envois et documents officiels continuent de partir de ProEco, comme aujourd'hui.</span></div>
+<div><b>SchoolBot reçoit une copie</b><span>Élèves, enseignants et classes sont repris tels quels : aucune liste à retaper.</span></div>
+<div><b>Tout reste sur ce PC</b><span>Le relais n'envoie rien sur internet et ne touche à aucune boîte mail.</span></div>
+</div>
+<div class="row" style="margin-top:14px"><button id="demobtn" onclick="demoStart()">Voir la démonstration</button><span class="note">Avec une école inventée : aucun code d'accès n'est nécessaire.</span></div></section>
 <section class="panel"><div class="label">1 · SENS DE L'ÉCHANGE</div>
 <h2>Dans quel sens allez-vous travailler ?</h2>
 <p>Le relais lit un fichier, vous laisse vérifier ses colonnes, puis produit le fichier attendu de l'autre côté. Rien ne quitte votre ordinateur.</p>
@@ -867,6 +933,7 @@ async function setDirection(k){
   info.direction=k;
   fetch('/api/direction',{method:'POST',body:JSON.stringify({direction:k})}).catch(()=>{});
   applyDirection();
+  if(table) check();
 }
 
 async function setPreset(k){
@@ -909,15 +976,38 @@ async function dbScan(){
   }catch(e){ $('#dbmsg').textContent=e.message; }
 }
 
+function showTables(d){
+  $('#dbbody').innerHTML=d.tables.map(t=>`<tr><td><b>${esc(t.name)}</b></td><td>${t.columns}</td><td>${t.rows==null?'?':t.rows}</td><td><button class="g" data-t="${esc(t.name)}">Lire</button></td></tr>`).join('');
+  document.querySelectorAll('#dbbody button').forEach(x=>x.onclick=()=>dbRead(x.dataset.t));
+  $('#dbtables').hidden=false;
+}
+
+async function demoStart(){
+  try{
+    const d=await j('/api/demo',{method:'POST',body:'{}'});
+    $('#demobar').hidden=false;
+    $('#dbmsg').textContent='Démonstration : '+d.school+', '+d.tables.length+' tables lues comme dans ProEco, sans rien y modifier.';
+    showTables(d);
+    if(info.direction!=='proeco_schoolbot') await setDirection('proeco_schoolbot');
+    await dbRead('ETUD');
+  }catch(e){ $('#dbmsg').textContent=e.message; }
+}
+
+async function demoStop(){
+  await j('/api/demo',{method:'POST',body:JSON.stringify({off:true})});
+  table=null;
+  ['#demobar','#dbtables','#mappanel','#checkpanel','#exportrow'].forEach(s=>$(s).hidden=true);
+  applyDirection(); dbScan();
+}
+
 async function dbConnect(){
   const b=$('#dbbtn'); b.disabled=true; $('#dbmsg').textContent='Connexion à ProEco…';
   try{
     const d=await j('/api/proeco/connect',{method:'POST',body:JSON.stringify({dsn:$('#dbdsn').value,licence:$('#dblic').value,password:$('#dbpwd').value})});
     $('#dbpwd').value='';
     $('#dbmsg').textContent='Connecté à '+d.dsn+' avec le compte '+d.user+' (lecture seule) : '+d.tables.length+' tables.';
-    $('#dbbody').innerHTML=d.tables.map(t=>`<tr><td><b>${esc(t.name)}</b></td><td>${t.columns}</td><td>${t.rows==null?'?':t.rows}</td><td><button class="g" data-t="${esc(t.name)}">Lire</button></td></tr>`).join('');
-    document.querySelectorAll('#dbbody button').forEach(x=>x.onclick=()=>dbRead(x.dataset.t));
-    $('#dbtables').hidden=false;
+    $('#demobar').hidden=true;
+    showTables(d);
   }catch(e){ $('#dbmsg').textContent=e.message; }
   b.disabled=false;
 }
@@ -926,6 +1016,7 @@ async function dbRead(name){
   $('#filemsg').textContent='Lecture de la table '+name+'…';
   try{
     table=await j('/api/proeco/table',{method:'POST',body:JSON.stringify({table:name})});
+    if(table.preset!==info.preset){info.preset=table.preset;document.querySelectorAll('#datasets .chip').forEach(c=>c.classList.toggle('on',c.dataset.k===info.preset));}
     render();
     $('#filemsg').textContent='Table lue dans ProEco : '+table.name+' ('+table.rows+' lignes).';
     $('#mappanel').scrollIntoView({behavior:'smooth'});
@@ -962,7 +1053,8 @@ async function check(){
     `<div class="stat"><b>${c.rows}</b><span>lignes lues</span></div>`+
     `<div class="stat"><b>${c.mapped}</b><span>colonnes importées</span></div>`+
     `<div class="stat"><b>${c.duplicates}</b><span>doublons</span></div>`+
-    `<div class="stat"><b>${c.unused.length}</b><span>colonnes ignorées</span></div>`;
+    `<div class="stat"><b>${c.unused.length}</b><span>colonnes ignorées</span></div>`+
+    (info.direction==='proeco_schoolbot'?`<div class="stat safe"><b>0</b><span>modification dans ProEco</span></div>`:'');
   const msgs=[];
   c.missing.forEach(m=>msgs.push(`${m.role} : ${m.count} ligne${m.count>1?'s':''} sans ${m.role.toLowerCase()} (${m.why}).`));
   if(c.duplicates) msgs.push(`${c.duplicates} ligne${c.duplicates>1?'s':''} en doublon.`);
@@ -1018,7 +1110,7 @@ class H(BaseHTTPRequestHandler):
             return self.reply(check_update())
         if self.path == "/api/proeco/scan":
             return self.reply({"folders": find_proeco(), "client": bool(find_client()),
-                               "connected": bool(DB["con"])})
+                               "connected": bool(DB["con"]), "demo": DB["demo"]})
         self.reply({"error": "not found"}, 404)
 
     def do_POST(self):
@@ -1050,8 +1142,10 @@ class H(BaseHTTPRequestHandler):
                                    "mapping": TABLE["mapping"], "preset": preset})
             if self.path == "/api/proeco/connect":
                 return self.reply(db_connect(p.get("dsn"), p.get("licence"), p.get("password")))
+            if self.path == "/api/demo":
+                return self.reply(demo_stop() if p.get("off") else demo_start())
             if self.path == "/api/proeco/report":
-                if not DB["con"]:
+                if not DB["tables"]:
                     return self.reply({"error": "Connectez-vous d'abord à la base ProEco."}, 400)
                 return self.reply({"text": schema_report(DB["dsn"], DB["user"], DB["tables"]),
                                    "filename": "plan-base-proeco.txt"})
@@ -1059,6 +1153,8 @@ class H(BaseHTTPRequestHandler):
                 headers, rows = db_table(p.get("table"))
                 name = "ProEco-%s" % p.get("table")
                 preset = TABLE["preset"] or load_state().get("preset", "enseignants")
+                if DB["demo"]:
+                    name, preset = "Demonstration-%s" % p.get("table"), DEMO[p.get("table")]["preset"]
                 TABLE.update(name=name, headers=headers, rows=rows, preset=preset,
                              mapping=guess_roles(headers, preset))
                 return self.reply({"name": name, "headers": headers, "rows": len(rows),

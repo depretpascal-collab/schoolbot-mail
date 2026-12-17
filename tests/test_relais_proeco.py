@@ -200,5 +200,32 @@ class RelaisProEcoTests(unittest.TestCase):
             con.close()
 
 
+    def test_demo_school_reads_like_proeco_without_any_access_code(self):
+        """En démonstration, une école inventée se lit sans base, sans licence et sans mot de passe."""
+        app = self.app
+        try:
+            started = app.demo_start()
+            self.assertIsNone(app.DB["con"])
+            self.assertEqual({t["name"] for t in started["tables"]}, {"ETUD", "PERSONNEL", "CLASSES"})
+            for name, table in app.DEMO.items():
+                headers, rows = app.db_table(name)
+                mapping = app.guess_roles(headers, table["preset"])
+                self.assertNotIn("ignore", mapping, name)
+                report = app.check_table(headers, rows, mapping, table["preset"])
+                self.assertEqual(report["rows"], len(table["rows"]))
+                self.assertEqual(report["duplicates"], 0)
+                self.assertEqual(report["missing"], [])
+        finally:
+            app.demo_stop()
+        self.assertFalse(app.DB["demo"])
+        with self.assertRaises(RuntimeError):
+            app.db_table("ETUD")
+
+    def test_page_states_that_proeco_stays_the_official_tool(self):
+        self.assertIn("ProEco n'est jamais modifié", self.app.PAGE)
+        self.assertIn("continuent de partir de ProEco", self.app.PAGE)
+        self.assertIn("modification dans ProEco", self.app.PAGE)
+
+
 if __name__ == "__main__":
     unittest.main()

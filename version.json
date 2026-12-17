@@ -2,7 +2,7 @@
   "version": "1.17",
   "notes": "Traçabilité des réponses : copie dans les messages envoyés, mail reçu marqué comme répondu et suivi local conservé après fermeture.",
   "relais": {
-    "version": "1.1",
-    "notes": "Lecture directe de la base ProEco 4 (Firebird) en lecture seule avec le compte externe officiel, plan de la base téléchargeable, puis contrôle et export comme pour un fichier."
+    "version": "1.2",
+    "notes": "Mode démonstration avec une école inventée, sans code d'accès : montre que ProEco n'est jamais modifié et reste le logiciel des envois officiels."
   }
 }

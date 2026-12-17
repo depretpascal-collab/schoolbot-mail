@@ -51,6 +51,7 @@
 - [ ] Formulaire Infodidac « Demande des codes d'accès » signé par la direction et envoyé — attend Pascal / l'école.
 - [ ] Premier essai sur un PC ProEco réel (Firebird 2.5, bibliothèque 32 ou 64 bits) et envoi du plan de la base — attend le mot de passe Infodidac.
 - [ ] Régler les correspondances élèves / enseignants / classes / attributions sur les vraies tables — attend le plan de la base.
+- [x] Relais 1.2 : mode démonstration pour les visites d'écoles (école inventée, aucun code d'accès, rappel visible que ProEco n'est jamais modifié et reste le logiciel des envois officiels) — 33 tests OK, parcours vérifié dans la fenêtre.
 - [ ] Envoi direct vers la base SchoolBot.be en un clic (clé d'école, point de réception existant à essayer et à compléter pour classes et attributions) — à faire dans le projet SchoolBot.be et dans le relais.
 - [ ] Retour SchoolBot → base ProEco (compte d'écriture) — seulement après accord explicite de Pascal et essai sur une copie de ProEco.
 
