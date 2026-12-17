@@ -26,3 +26,9 @@
 ## Accès Microsoft 365 (enseignementbw.be)
 - [ ] Message d’approbation envoyé au service informatique (support@enseignementbw.be, copie da2-it@brabantwallon.be) — attend Pascal.
 - [ ] Reconnexion de jennifer.duhait@enseignementbw.be une fois l’accès approuvé.
+
+## Relais SchoolBot.be ↔ ProEco 4/5 (17/12)
+- [x] Choisir un programme de bureau séparé, sans connexion mail ni autorisation Microsoft ; SchoolBot Mail reste inchangé.
+- [ ] Recevoir un export ProEco 4 anonymisé contenant les colonnes élèves, classes et enseignants — attend Pascal.
+- [ ] Recevoir un export ProEco 5 anonymisé — attend Pascal.
+- [ ] Construire les conversions à partir des colonnes réelles, avec aperçu et contrôle des erreurs.
