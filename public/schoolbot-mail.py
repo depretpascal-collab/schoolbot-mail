@@ -19,11 +19,13 @@ CONF_PATH = os.path.join(os.path.expanduser("~"), ".mailpilot", "config.json")
 CFG = {}
 
 # Numéro de version : à augmenter à chaque nouvelle version, en même temps que version.json
-VERSION = "1.16"
+VERSION = "1.17"
 DONATION_URL = "https://educlan.org/adhesion"
 SCHOOLBOT_URL = "https://schoolbot.be"
 SUPPORT_PATH = os.path.join(os.path.expanduser("~"), ".mailpilot", "support.json")
+HISTORY_PATH = os.path.join(os.path.expanduser("~"), ".mailpilot", "history.json")
 SUPPORT = {"show": False}
+PROCESSED_CATEGORY = "SchoolBot Mail — répondu"
 # Adresse du dépôt GitHub (ex. "pascal/schoolbot-mail") ; vide = pas de vérification
 GITHUB_REPO = "depretpascal-collab/schoolbot-mail"
 
@@ -107,6 +109,54 @@ def register_support_launch():
     except OSError:
         pass  # Un appel aux dons ne doit jamais empêcher le programme de démarrer.
     SUPPORT["show"] = due
+
+
+def load_history():
+    """Charge le suivi local ; un fichier illisible ne bloque jamais la boîte mail."""
+    try:
+        with open(HISTORY_PATH, encoding="utf-8") as f:
+            rows = json.load(f)
+        return [r for r in rows if isinstance(r, dict)][:500] if isinstance(rows, list) else []
+    except (OSError, ValueError, TypeError):
+        return []
+
+
+def save_history(rows):
+    """Écriture atomique : fermer le programme pendant l'enregistrement ne détruit pas le suivi."""
+    os.makedirs(os.path.dirname(HISTORY_PATH), exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix="history-", dir=os.path.dirname(HISTORY_PATH))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(rows[:500], f, ensure_ascii=False)
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp, HISTORY_PATH)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def record_reply(p, provider, warning=""):
+    """Conserve la réponse sur ce PC uniquement, rattachée au compte qui l'a envoyée."""
+    row = {
+        "id": str(time.time_ns()),
+        "sent_at": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
+        "account": CFG.get("ms_email") or CFG.get("email") or "",
+        "provider": provider,
+        "to": p.get("to", ""),
+        "subject": p.get("subject", ""),
+        "body": p.get("body", ""),
+        "synced": not bool(warning),
+        "warning": warning,
+    }
+    rows = load_history()
+    rows.insert(0, row)
+    save_history(rows)
 
 
 def imap_connect(c=None):
@@ -481,6 +531,60 @@ def graph_mail(p, subj):
                                    "saveToSentItems": True})
 
 
+def graph_mark_answered(m):
+    """Laisse le mail reçu dans la boîte, avec une catégorie visible dans Outlook."""
+    current = graph("/me/messages/" + m["gid"] + "?$select=categories")
+    categories = [c for c in current.get("categories", []) if isinstance(c, str)]
+    if PROCESSED_CATEGORY not in categories:
+        categories.append(PROCESSED_CATEGORY)
+    graph("/me/messages/" + m["gid"], "PATCH", {"categories": categories, "isRead": True})
+
+
+def sent_folder(M):
+    """Repère le dossier envoyé chez Gmail, Microsoft, OVH et les autres hébergeurs IMAP."""
+    _, boxes = M.list()
+    for raw in boxes or []:
+        line = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw)
+        match = re.search(r'(?:\"([^\"]+)\"|([^\s]+))\s*$', line)
+        folder = (match.group(1) or match.group(2)) if match else ""
+        base = re.split(r"[/.]", folder)[-1].lower()
+        if "\\sent" in line.lower() or base in (
+                "sent", "sent items", "sent mail", "envoyés", "éléments envoyés",
+                "elements envoyes", "messages envoyés", "objets envoyés"):
+            return folder
+    return ""
+
+
+def imap_sync_reply(mail_id, msg):
+    """Copie la réponse dans Envoyés et marque le mail initial comme répondu, sans le déplacer."""
+    warnings = []
+    M = imap_connect()
+    try:
+        try:
+            folder = sent_folder(M)
+            if not folder:
+                raise RuntimeError("dossier Messages envoyés introuvable")
+            typ, _ = M.append(folder, "\\Seen", datetime.datetime.now().astimezone(), msg.as_bytes())
+            if typ != "OK":
+                raise RuntimeError("la copie a été refusée par le serveur")
+        except Exception as e:
+            warnings.append("La copie dans Messages envoyés n'a pas pu être créée (" + str(e)[:120] + ").")
+        if mail_id:
+            try:
+                M.select("INBOX")
+                typ, _ = M.store(str(mail_id), "+FLAGS", "(\\Answered)")
+                if typ != "OK":
+                    raise RuntimeError("le serveur a refusé le marquage")
+            except Exception as e:
+                warnings.append("Le mail reçu n'a pas pu être marqué comme répondu (" + str(e)[:120] + ").")
+    finally:
+        try:
+            M.logout()
+        except Exception:
+            pass
+    return warnings
+
+
 PREF = ["mistral-small", "mistral-nemo", "gemma2:9b", "gemma2", "llama3.2", "mistral"]
 _MODEL = {}
 
@@ -632,16 +736,32 @@ def draft(m):
     return out + (f"\n\n{sig}" if sig else "")
 
 
+def reply_result(p, provider, warnings):
+    """Après un envoi réussi, un souci de suivi ne doit jamais faire croire que le mail n'est pas parti."""
+    warning = " ".join(warnings)
+    try:
+        record_reply(p, provider, warning)
+    except Exception:
+        warning = (warning + " Le suivi local n'a pas pu être enregistré.").strip()
+    return {"ok": True, "warning": warning}
+
+
 def send(p):
     subj = p["subject"]
     subj = subj if subj.lower().startswith("re:") else "Re: " + subj
     if is_ms():
         m = MAILS.get(str(p.get("id")))
         if m and m.get("gid"):
-            graph_reply(m, p["body"])
-            return
-        graph_mail(p, subj)
-        return
+            graph_reply(m, p["body"])  # createReply/send enregistre la réponse dans Messages envoyés
+        else:
+            graph_mail(p, subj)
+        warnings = []
+        if m and m.get("gid"):
+            try:
+                graph_mark_answered(m)
+            except Exception as e:
+                warnings.append("Le mail reçu n'a pas pu être marqué comme répondu (" + str(e)[:120] + ").")
+        return reply_result(p, "Microsoft 365", warnings)
     msg = EmailMessage()
     msg["From"], msg["To"] = CFG.get("email") or CFG["user"], p["to"]
     msg["Subject"] = subj
@@ -652,6 +772,11 @@ def send(p):
     s = smtp_connect()
     s.send_message(msg)
     s.quit()
+    try:
+        warnings = imap_sync_reply(p.get("id"), msg)
+    except Exception as e:
+        warnings = ["La boîte d’origine n'a pas pu être mise à jour (" + str(e)[:120] + ")."]
+    return reply_result(p, "IMAP/SMTP", warnings)
 
 
 PAGE = """<!doctype html><html lang="fr"><meta charset="utf-8"><title>SchoolBot Mail</title>
@@ -697,6 +822,7 @@ h3.big{font-size:30px;line-height:1.15;margin:26px 0 18px;letter-spacing:-.02em}
 .mail:hover{border-color:var(--ac);box-shadow:0 6px 18px -10px rgba(37,99,235,.35)}.mail .dot{margin-top:8px}
 .mail b{display:block}.mail small{color:var(--mut)}.mail .tag{margin-left:auto;font-size:11px;font-weight:700;padding:3px 9px;border-radius:20px;border:1px solid currentColor;white-space:nowrap}
 .ready{font-size:11px;font-weight:600;color:var(--grn);margin-top:4px}
+.sync-warning{color:var(--org);font-size:12px;margin-top:5px}.history-date{color:var(--mut);font-size:12px;white-space:nowrap}
 .split{display:grid;grid-template-columns:1fr 1fr;gap:20px;align-items:start}
 .label{font-size:12px;letter-spacing:.12em;font-weight:700;color:var(--mut);display:flex;align-items:center;gap:8px}
 pre{white-space:pre-wrap;font:inherit;margin:12px 0 0;color:#3a4150;max-height:65vh;overflow:auto}
@@ -731,7 +857,7 @@ header{flex-wrap:wrap}.brand{min-width:240px;flex-wrap:wrap}
 @media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
 </style>
 <header><div class="brand"><div class="orb"></div><img class="brandlogo" src="data:image/png;base64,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" alt="SchoolBot Mail"><small>développé par Educlan Asbl</small></div>
-<span id="who"></span><button class="donate" onclick="donate()">♥ Faire un don</button><button class="g" onclick="schoolbot()">SchoolBot.be</button><button class="g" onclick="gear()">⚙ Réglages</button><button class="g" id="btnout" style="display:none" onclick="logout()">Déconnexion</button><button onclick="load()">Traiter mes mails</button></header>
+<span id="who"></span><button class="donate" onclick="donate()">♥ Faire un don</button><button class="g" onclick="schoolbot()">SchoolBot.be</button><button class="g" onclick="showHistory()">Suivi</button><button class="g" onclick="gear()">⚙ Réglages</button><button class="g" id="btnout" style="display:none" onclick="logout()">Déconnexion</button><button onclick="load()">Traiter mes mails</button></header>
 <p class="support-note">Gratuit grâce aux dons : vous permettez à Educlan Asbl de développer et d’innover pour l’éducation.</p>
 <div id="upd" style="display:none;margin:10px auto 0;max-width:1100px;padding:12px 16px;border-radius:14px;background:#fff7e6;border:1px solid #f3c56b;font-size:14px"></div>
 <section id="support" hidden aria-labelledby="support-title"><div class="support-content">
@@ -747,7 +873,7 @@ header{flex-wrap:wrap}.brand{min-width:240px;flex-wrap:wrap}
 <main id="app"></main>
 <script>
 setInterval(()=>fetch('/api/ping').catch(()=>{}),5000);fetch('/api/ping');addEventListener('pagehide',()=>navigator.sendBeacon('/api/bye','{}'));
-const $=s=>document.querySelector(s);const app=$('#app');let mails=[],cur=null,filter=null,cfg={},msFound=0;
+const $=s=>document.querySelector(s);const app=$('#app');let mails=[],cur=null,filter=null,cfg={},msFound=0,followups=[];
 fetch('/api/support').then(r=>r.json()).then(s=>{$('#support').hidden=!s.show}).catch(()=>{});
 function dismissSupport(){$('#support').hidden=true;fetch('/api/support/dismiss',{method:'POST',body:'{}'}).catch(()=>{})}
 async function donate(){try{const r=await fetch('/api/support/donate',{method:'POST',body:'{}'});if(!r.ok)throw new Error();}catch(e){alert('La page de dons est accessible sur https://educlan.org/adhesion.')}}
@@ -846,22 +972,33 @@ function list(f){filter=f;const c=counts();
  for(const[k,[lab,col]]of Object.entries(CATS))if(c[k])h+='<div class="'+(k===filter?'on':'')+'" onclick="list(&quot;'+k+'&quot;)"><span class="dot" style="color:'+col+';background:'+col+'"></span>'+lab+'<span>'+c[k]+'</span></div>';
  h+='<div onclick="summary()" style="margin-top:10px">← Vue d’ensemble</div></div><div>';
  for(const m of mails.filter(m=>m.category===filter)){const[lab,col]=CATS[m.category];
-  h+='<div class="mail" onclick="openMail(&quot;'+m.id+'&quot;)"><span class="dot" style="color:'+col+';background:'+col+'"></span><div><b>'+esc(name(m.from))+' · '+esc(m.subject)+'</b><small>'+esc(m.summary)+'</small>'+(m.draft?'<div class="ready">● Réponse prête</div>':'')+'</div><span class="tag" style="color:'+col+'">'+lab+'</span></div>'}
+  h+='<div class="mail" onclick="openMail(&quot;'+m.id+'&quot;)"><span class="dot" style="color:'+col+';background:'+col+'"></span><div><b>'+esc(name(m.from))+' · '+esc(m.subject)+'</b><small>'+esc(m.summary)+'</small>'+(m.sent?'<div class="ready">✓ Réponse envoyée et suivie</div>':m.draft?'<div class="ready">● Réponse prête</div>':'')+'</div><span class="tag" style="color:'+col+'">'+lab+'</span></div>'}
  app.innerHTML=h+'</div></div>'}
 function getDraft(m){if(!m.p)m.p=fetch('/api/draft',{method:'POST',body:JSON.stringify({id:m.id})}).then(r=>r.json()).then(j=>{if(j.draft)m.draft=j.draft;else m.p=null;return j});return m.p}
 async function prefetch(){for(const m of mails.filter(m=>m.category==='urgent'||m.category==='repondre')){try{await getDraft(m)}catch(e){}}}
 async function openMail(id){cur=mails.find(m=>m.id===id);
  app.innerHTML='<div class="row" style="margin-bottom:14px"><button class="g" onclick="list(filter)">← Retour</button></div><div class="split"><div class="panel"><div class="label">MAIL REÇU</div><h2 style="margin:8px 0 2px;font-size:20px">'+esc(cur.subject)+'</h2><small style="color:var(--mut)">'+esc(cur.from)+' · '+esc(cur.date)+'</small><pre id="mb">'+esc(cur.body)+'</pre></div>'+
  '<div class="panel reply"><div class="label"><span class="dot" style="color:var(--yel);background:var(--yel)"></span>RÉPONSE PRÉPARÉE PAR L’IA</div><h2 style="margin:8px 0 2px;font-size:18px">Re: '+esc(cur.subject.replace(/^re: */i,''))+'</h2><small style="color:var(--mut)">À : '+esc(cur.from)+'</small>'+
- '<textarea id="reply" readonly>Rédaction en cours…</textarea><div class="note">✦ Rédigée à partir de l’historique — vous validez, il envoie.</div><div class="row"><button class="g" onclick="edit()">✎ Modifier</button><button class="g" onclick="redo()">↻ Regénérer</button><button class="grow" onclick="sendIt()">✉ Envoyer</button></div><p id="st"></p></div></div>';
+ '<textarea id="reply" readonly>Rédaction en cours…</textarea><div class="note">✦ Rédigée à partir de l’historique — vous validez, il envoie. La réponse restera visible dans votre boîte et dans Suivi.</div><div class="row"><button class="g" onclick="edit()">✎ Modifier</button><button class="g" onclick="redo()">↻ Regénérer</button><button class="grow" id="sendbtn" onclick="sendIt()">✉ Envoyer</button></div><p id="st"></p></div></div>';
  try{const j=await(await fetch('/api/open',{method:'POST',body:JSON.stringify({id})})).json();
   if(j.body&&$('#mb'))$('#mb').textContent=j.body}catch(e){}
  const j=await getDraft(cur);$('#reply').value=cur.draft||('Erreur : '+j.error)}
 function edit(){const t=$('#reply');t.readOnly=false;t.focus()}
 async function redo(){cur.p=null;cur.draft=null;$('#reply').value='Rédaction en cours…';const j=await getDraft(cur);$('#reply').value=cur.draft||('Erreur : '+j.error)}
-async function sendIt(){if(!confirm('Envoyer cette réponse à '+cur.reply_to+' ?'))return;$('#st').textContent='Envoi…';
- const r=await fetch('/api/send',{method:'POST',body:JSON.stringify({id:cur.id,to:cur.reply_to,subject:cur.subject,body:$('#reply').value,message_id:cur.message_id})});
- const j=await r.json();$('#st').textContent=j.ok?'✅ Envoyé':'Erreur : '+j.error}
+async function sendIt(){if(!confirm('Envoyer cette réponse à '+cur.reply_to+' ?'))return;const btn=$('#sendbtn');btn.disabled=true;$('#st').textContent='Envoi…';
+ try{const r=await fetch('/api/send',{method:'POST',body:JSON.stringify({id:cur.id,to:cur.reply_to,subject:cur.subject,body:$('#reply').value,message_id:cur.message_id})});
+  const j=await r.json();if(j.ok){cur.sent=true;btn.style.display='none';$('#st').textContent=j.warning?'✅ Envoyé. '+j.warning:'✅ Envoyé · copie dans votre boîte et suivi enregistré.'}
+  else{$('#st').textContent='Erreur : '+j.error;btn.disabled=false}}
+ catch(e){$('#st').textContent="L'envoi a échoué. Vérifiez votre connexion puis réessayez.";btn.disabled=false}}
+const historyDate=s=>{const d=new Date(s);return isNaN(d)?String(s||''):d.toLocaleString('fr-BE')};
+function backToMails(){if(mails.length)summary();else load()}
+async function showHistory(){app.innerHTML='<div class="panel"><h2>Chargement du suivi…</h2></div>';
+ try{const r=await fetch('/api/history');const j=await r.json();if(!Array.isArray(j))throw new Error(j.error||'Suivi indisponible');followups=j;
+  let h='<div class="row" style="margin-bottom:14px"><button class="g" onclick="backToMails()">← Retour aux mails</button></div><div class="panel"><h2 style="margin:0">Suivi des réponses</h2><p style="color:var(--mut);margin-bottom:0">Vos réponses restent conservées sur cet ordinateur, même après fermeture du programme. Elles sont aussi dans les messages envoyés de votre boîte.</p></div>';
+  if(!followups.length)h+='<div class="panel" style="margin-top:14px"><p>Aucune réponse envoyée avec ce compte pour le moment.</p></div>';
+  for(const[i,m]of followups.entries())h+='<div class="mail" style="margin-top:14px" onclick="openHistory('+i+')"><span class="dot" style="color:var(--grn);background:var(--grn)"></span><div><b>'+esc(m.subject)+'</b><small>À : '+esc(m.to)+'</small>'+(m.warning?'<div class="sync-warning">'+esc(m.warning)+'</div>':'<div class="ready">✓ Boîte d’origine mise à jour</div>')+'</div><span class="history-date">'+esc(historyDate(m.sent_at))+'</span></div>';
+  app.innerHTML=h}catch(e){app.innerHTML='<div class="panel"><h2>Suivi indisponible</h2><p>'+esc(e.message)+'</p><button class="g" onclick="backToMails()">Retour</button></div>'}}
+function openHistory(i){const m=followups[i];if(!m)return;app.innerHTML='<div class="row" style="margin-bottom:14px"><button class="g" onclick="showHistory()">← Retour au suivi</button></div><div class="panel"><div class="label">RÉPONSE ENVOYÉE</div><h2 style="margin:8px 0 2px">'+esc(m.subject)+'</h2><p style="color:var(--mut)">À : '+esc(m.to)+' · '+esc(historyDate(m.sent_at))+'</p><pre>'+esc(m.body)+'</pre>'+(m.warning?'<p class="sync-warning">'+esc(m.warning)+'</p>':'<p class="ready">✓ Copie enregistrée dans la boîte d’origine.</p>')+'</div>'}
 load();
 </script></html>"""
 
@@ -1037,6 +1174,10 @@ class H(BaseHTTPRequestHandler):
             return self.reply(check_update())
         if self.path == "/api/support":
             return self.reply(SUPPORT)
+        if self.path == "/api/history":
+            account = CFG.get("ms_email") or CFG.get("email") or ""
+            rows = [r for r in load_history() if account and r.get("account") == account]
+            return self.reply(rows)
         if self.path == "/api/ms/status":
             return self.reply(ms_public())
         if self.path == "/api/mails":
@@ -1126,8 +1267,7 @@ class H(BaseHTTPRequestHandler):
             if self.path == "/api/draft":
                 return self.reply({"draft": draft(MAILS[p["id"]])})
             if self.path == "/api/send":
-                send(p)
-                return self.reply({"ok": True})
+                return self.reply(send(p))
         except Exception as e:
             return self.reply({"error": str(e)}, 500)
         self.reply({"error": "not found"}, 404)

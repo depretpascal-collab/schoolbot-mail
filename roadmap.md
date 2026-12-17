@@ -16,6 +16,13 @@
 - [x] Logo placé dans l’en-tête de la page de présentation et dans celui de l’assistant (1.16) ; icône d’onglet remplacée ; 10 tests de régression OK.
 - [ ] Construction GitHub relancée pour publier la 1.16 (à lancer par Pascal : Actions → Build desktop → Run workflow).
 
+## Traçabilité des mails traités (17/12)
+- [x] Enregistrer chaque réponse dans les messages envoyés de la boîte d’origine.
+- [x] Marquer le mail reçu comme répondu, sans le déplacer ni l’effacer.
+- [x] Conserver un écran de suivi local après fermeture et réouverture du programme.
+- [x] Ajouter les tests de régression et vérifier le parcours complet (13 tests OK, suivi contrôlé dans la fenêtre).
+- [ ] Construction GitHub de la 1.17 et essai sur une vraie boîte (à lancer par Pascal : Actions → Build desktop → Run workflow).
+
 ## Accès Microsoft 365 (enseignementbw.be)
 - [ ] Message d’approbation envoyé au service informatique (support@enseignementbw.be, copie da2-it@brabantwallon.be) — attend Pascal.
 - [ ] Reconnexion de jennifer.duhait@enseignementbw.be une fois l’accès approuvé.

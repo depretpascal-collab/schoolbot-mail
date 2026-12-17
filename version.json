@@ -1,4 +1,4 @@
 {
-  "version": "1.16",
-  "notes": "Nouveau logo SchoolBot Mail dans l'en-tête de l'assistant, et nouvelle icône pour l'application et l'onglet du navigateur."
+  "version": "1.17",
+  "notes": "Traçabilité des réponses : copie dans les messages envoyés, mail reçu marqué comme répondu et suivi local conservé après fermeture."
 }

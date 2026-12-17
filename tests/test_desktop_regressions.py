@@ -5,7 +5,7 @@ import pathlib
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 
@@ -104,6 +104,69 @@ class DesktopRegressionTests(unittest.TestCase):
             with patch.object(self.app, "_post", return_value={"access_token": "new", "expires_in": 3600}) as post:
                 self.assertEqual(self.app.ms_token(), "new")
             self.assertEqual(post.call_args[0][1]["scope"], self.app.MS_SCOPE)
+
+    def test_imap_reply_is_copied_to_sent_and_original_is_marked_answered(self):
+        with tempfile.TemporaryDirectory() as folder:
+            self.app.HISTORY_PATH = str(pathlib.Path(folder) / "history.json")
+            self.app.CFG = {"email": "secretariat@example.invalid", "user": "secretariat@example.invalid",
+                            "pass": "fake-test-password"}
+            smtp, imap = MagicMock(), MagicMock()
+            imap.list.return_value = ("OK", [b'(\\HasNoChildren \\Sent) "/" "Sent Items"'])
+            imap.append.return_value = ("OK", [b"saved"])
+            imap.store.return_value = ("OK", [b"17 (FLAGS (\\Answered))"])
+            reply = {"id": "17", "to": "parent@example.invalid", "subject": "Absence",
+                     "body": "Bonjour, voici la réponse.", "message_id": "<original@example.invalid>"}
+            with patch.object(self.app, "smtp_connect", return_value=smtp), \
+                    patch.object(self.app, "imap_connect", return_value=imap):
+                result = self.app.send(reply)
+            self.assertTrue(result["ok"])
+            self.assertEqual(result["warning"], "")
+            smtp.send_message.assert_called_once()
+            appended = imap.append.call_args.args
+            self.assertEqual(appended[0], "Sent Items")
+            self.assertEqual(appended[1], "\\Seen")
+            self.assertIn(b"Bonjour, voici la", appended[3])
+            self.assertEqual(imap.store.call_args.args, ("17", "+FLAGS", "(\\Answered)"))
+            self.assertEqual(self.app.load_history()[0]["body"], reply["body"])
+
+    def test_microsoft_reply_marks_original_without_moving_it(self):
+        with tempfile.TemporaryDirectory() as folder:
+            self.app.HISTORY_PATH = str(pathlib.Path(folder) / "history.json")
+            self.app.CFG = {"email": "direction@example.invalid", "ms_email": "direction@example.invalid",
+                            "ms_access": "token", "ms_expiry": 9e12}
+            self.app.MAILS = {"1": {"gid": "graph-message"}}
+            calls = []
+
+            def graph(path, method="GET", body=None):
+                calls.append((path, method, body))
+                return {"categories": ["École"]} if method == "GET" else {}
+
+            reply = {"id": "1", "to": "parent@example.invalid", "subject": "Inscription", "body": "Réponse envoyée."}
+            with patch.object(self.app, "graph_reply") as graph_reply, \
+                    patch.object(self.app, "graph", side_effect=graph):
+                result = self.app.send(reply)
+            graph_reply.assert_called_once_with(self.app.MAILS["1"], "Réponse envoyée.")
+            updates = [c for c in calls if c[1] == "PATCH"]
+            self.assertEqual(len(updates), 1)
+            self.assertEqual(updates[0][0], "/me/messages/graph-message")
+            self.assertEqual(updates[0][2]["categories"], ["École", self.app.PROCESSED_CATEGORY])
+            self.assertTrue(updates[0][2]["isRead"])
+            self.assertTrue(result["ok"])
+            self.assertEqual(self.app.load_history()[0]["subject"], "Inscription")
+
+    def test_reply_history_survives_restart_and_keeps_the_reply_text(self):
+        with tempfile.TemporaryDirectory() as folder:
+            self.app.HISTORY_PATH = str(pathlib.Path(folder) / "history.json")
+            self.app.CFG = {"email": "secretariat@example.invalid"}
+            reply = {"to": "parent@example.invalid", "subject": "Réunion", "body": "La réunion est confirmée."}
+            self.app.record_reply(reply, "IMAP/SMTP")
+            self.app.MAILS.clear()
+            self.app.CFG = {}
+            restored = self.app.load_history()
+            self.assertEqual(len(restored), 1)
+            self.assertEqual(restored[0]["subject"], "Réunion")
+            self.assertEqual(restored[0]["body"], "La réunion est confirmée.")
+            self.assertEqual(restored[0]["account"], "secretariat@example.invalid")
 
 
 if __name__ == "__main__":
