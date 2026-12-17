@@ -29,6 +29,7 @@
 
 ## Relais SchoolBot.be ↔ ProEco 4/5 (17/12)
 - [x] Choisir un programme de bureau séparé, sans connexion mail ni autorisation Microsoft ; SchoolBot Mail reste inchangé.
-- [ ] Recevoir un export ProEco 4 anonymisé contenant les colonnes élèves, classes et enseignants — attend Pascal.
-- [ ] Recevoir un export ProEco 5 anonymisé — attend Pascal.
-- [ ] Construire les conversions à partir des colonnes réelles, avec aperçu et contrôle des erreurs.
+- [ ] Recevoir le fichier ProEco 4 d’attributions des enseignants anonymisé (seul fichier repéré pour l’instant) — attend Pascal.
+- [ ] Recevoir ou obtenir ensuite un export ProEco 4 des élèves et classes — attend Pascal.
+- [ ] ProEco 5 : reprendre seulement si Pascal obtient plus tard un exemple de fichier ou un accès de test ; aucun fichier disponible actuellement.
+- [ ] Construire les conversions ProEco 4 à partir des colonnes réelles, avec aperçu et contrôle des erreurs.
