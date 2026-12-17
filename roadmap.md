@@ -29,7 +29,13 @@
 
 ## Relais SchoolBot.be ↔ ProEco 4/5 (17/12)
 - [x] Choisir un programme de bureau séparé, sans connexion mail ni autorisation Microsoft ; SchoolBot Mail reste inchangé.
+- [x] Créer l'instance séparée : propre fenêtre, propre port, propre icône, aucune lecture de boîte mail.
+- [x] Les deux sens dès la première version (choix de Pascal) : ProEco → SchoolBot et SchoolBot → ProEco.
+- [x] Lire .csv, .tsv et .xlsx, reconnaître les colonnes, contrôler doublons et valeurs vides, exporter en CSV ou .xlsx.
+- [x] Tests de régression du relais (25 tests OK) et parcours vérifié dans la fenêtre du programme.
+- [ ] Construction GitHub du relais en .exe et .app (à lancer par Pascal : Actions → Build desktop → Run workflow).
+- [ ] Icône macOS du relais (l'icône Windows est prête) — à faire quand le relais sera construit sur GitHub.
 - [ ] Recevoir le fichier ProEco 4 d’attributions des enseignants anonymisé (seul fichier repéré pour l’instant) — attend Pascal.
 - [ ] Recevoir ou obtenir ensuite un export ProEco 4 des élèves et classes — attend Pascal.
 - [ ] ProEco 5 : reprendre seulement si Pascal obtient plus tard un exemple de fichier ou un accès de test ; aucun fichier disponible actuellement.
-- [ ] Construire les conversions ProEco 4 à partir des colonnes réelles, avec aperçu et contrôle des erreurs.
+- [ ] Ajuster les colonnes reconnues sur les vrais fichiers ProEco reçus.

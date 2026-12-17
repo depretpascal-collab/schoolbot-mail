@@ -23,3 +23,4 @@
 ## SchoolBot Relais ProEco
 
 - Build the ProEco import/export relay as a separate desktop program with its own entry point and icon, never as a SchoolBot Mail tab; it must not access mailboxes or reuse their credentials, so schools can install it without Microsoft authorization.
+- The relay must stay dependency-free (Python standard library only) like SchoolBot Mail, and work only on the file the user drops into it.
