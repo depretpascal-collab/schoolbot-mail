@@ -40,5 +40,7 @@
 - [ ] ProEco 5 : reprendre seulement si Pascal obtient plus tard un exemple de fichier ou un accès de test ; aucun fichier disponible actuellement.
 - [ ] Ajuster les colonnes reconnues sur les vrais fichiers ProEco reçus.
 - [ ] Objectif final : mise à jour ProEco ↔ SchoolBot en un clic après configuration initiale, et non simple conversion manuelle.
-- [ ] Vérifier le moyen d'export/import automatique disponible sur le PC ProEco 4 — attend la réponse de Pascal et un environnement de test.
+- [x] Préciser le mode d'export sur le PC ProEco 4 : Pascal confirme un export manuel depuis ProEco.
+- [ ] Vérifier les possibilités d'import ProEco 4 pour les données visées — attend Pascal et un environnement de test.
+- [ ] Automatiser le traitement après export manuel sans annoncer une synchronisation intégrale — attend le fichier d'attributions anonymisé et un accès SchoolBot de test.
 - [ ] Valider les échanges authentifiés avec SchoolBot, les identifiants de rapprochement et les règles de conflits avant toute mise à jour automatique — attend les formats réels et l'accès de test.
