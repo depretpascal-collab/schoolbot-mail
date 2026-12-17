@@ -1,6 +1,7 @@
 """Run with: python3 -m unittest discover -s tests -v."""
 import importlib.util
 import inspect
+import os
 import pathlib
 import subprocess
 import tempfile
@@ -127,6 +128,76 @@ class RelaisProEcoTests(unittest.TestCase):
         info = self.app.PAGE.split("<script>", 1)[1].split("</script>", 1)[0]
         self.assertIn("info.directions", info)
         self.assertIn("/api/direction", info)
+
+    # ----- Lecture directe de la base ProEco (Firebird) -----
+    def test_the_proeco_database_is_only_opened_read_only(self):
+        """Le relais ne doit jamais pouvoir modifier ProEco : transaction lecture seule, compte L."""
+        self.assertIn(8, self.app.TPB_READ_ONLY)      # isc_tpb_read
+        self.assertNotIn(9, self.app.TPB_READ_ONLY)   # isc_tpb_write
+        self.assertEqual(self.app.proeco_user("1008"), "IDD1008L")
+        self.assertEqual(self.app.proeco_user(" n° 1008 "), "IDD1008L")
+        source = SOURCE.read_text(encoding="utf-8")
+        self.assertNotIn("proeco_user(licence, True)", source)
+        self.assertNotIn("write=True", source)
+
+    def test_a_licence_number_is_required(self):
+        with self.assertRaises(ValueError):
+            self.app.proeco_user("")
+
+    def test_serveur_txt_gives_the_database_address(self):
+        text = "# commentaire\r\n#   Host=IGNORE\r\nHost=SERVEUR\r\nDirPrinc=C:\\ProEco\\\r\n"
+        self.assertEqual(self.app.parse_serveur_txt(text), {"host": "SERVEUR", "dirprinc": "C:\\ProEco\\"})
+        self.assertEqual(self.app.make_dsn("SERVEUR", "C:/ProEco/DataFB/ETUD.FDB"), "SERVEUR:C:/ProEco/DataFB/ETUD.FDB")
+        self.assertEqual(self.app.make_dsn("localhost", "C:/ProEco/DataFB/ETUD.FDB"), "C:/ProEco/DataFB/ETUD.FDB")
+
+    def test_a_proeco_folder_is_recognised_with_its_databases(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = pathlib.Path(folder)
+            (root / "DataFB").mkdir()
+            (root / "DataFB" / "ETUD.FDB").write_bytes(b"")
+            (root / "Serveur.txt").write_text("Host=SRV\n", encoding="latin-1")
+            found = self.app.find_proeco(str(root))
+        self.assertEqual(len(found), 1)
+        self.assertEqual(found[0]["host"], "SRV")
+        self.assertEqual([b["name"] for b in found[0]["bases"]], ["ETUD.FDB"])
+        self.assertTrue(found[0]["bases"][0]["dsn"].startswith("SRV:"))
+
+    def test_only_tables_from_the_database_plan_can_be_read(self):
+        class Fake:
+            def query(self, sql, limit=0):
+                return ["NOM"], [[sql]]
+        self.app.DB.update(con=Fake(), tables=[{"name": "ETUD", "rows": 1, "columns": [
+            {"name": "NOM", "type": "texte (40)"}, {"name": "PHOTO", "type": "document ou image"}]}])
+        try:
+            self.assertEqual(self.app.db_table("ETUD")[1], [['SELECT "NOM" FROM "ETUD"']])
+            with self.assertRaises(ValueError):
+                self.app.db_table('ETUD"; DROP TABLE ETUD; --')
+        finally:
+            self.app.DB.update(con=None, tables=[])
+
+    def test_the_database_plan_carries_no_personal_data(self):
+        tables = [{"name": "ETUD", "rows": 2, "columns": [{"name": "NOM", "type": "texte (40)"}]}]
+        report = self.app.schema_report("SRV:C:/ProEco/DataFB/ETUD.FDB", "IDD1008L", tables)
+        self.assertIn("[ETUD] 2 ligne(s)", report)
+        self.assertIn("NOM : texte (40)", report)
+        self.assertNotIn("SRV", report)  # ni le nom du serveur, ni le chemin complet
+
+    @unittest.skipUnless(os.environ.get("RELAIS_FBCLIENT") and os.environ.get("RELAIS_FBTEST_DB"),
+                         "base Firebird d'essai non disponible")
+    def test_a_real_firebird_database_is_read_and_cannot_be_written(self):
+        con = self.app.Firebird(os.environ["RELAIS_FBTEST_DB"], "SYSDBA", "masterkey")
+        try:
+            names, rows = con.query("SELECT MATRIC, NOM, PRENOM, DATENAISS, MOYENNE FROM ETUD ORDER BY MATRIC")
+            self.assertEqual(names, ["MATRIC", "NOM", "PRENOM", "DATENAISS", "MOYENNE"])
+            self.assertEqual(rows[0], ["1001", "Dupont", "Jérôme", "2012-03-04", "14.50"])
+            plan = {t["name"]: t for t in self.app.db_schema(con)}
+            self.assertEqual(plan["ETUD"]["rows"], 2)
+            self.assertIn("ADRESSES", plan)
+            with self.assertRaises(RuntimeError) as refused:
+                con.query("INSERT INTO ETUD (MATRIC) VALUES (5)")
+            self.assertIn("read-only", str(refused.exception))
+        finally:
+            con.close()
 
 
 if __name__ == "__main__":

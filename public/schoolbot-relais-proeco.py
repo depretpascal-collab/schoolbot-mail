@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""SchoolBot Relais ProEco - préparer un fichier ProEco pour SchoolBot (et l'inverse).
+"""SchoolBot Relais ProEco - lire ProEco (base ou fichier) pour SchoolBot, et l'inverse.
 
 Programme de bureau autonome : il ne lit aucune boîte mail, ne demande aucune
-autorisation Microsoft et n'envoie rien sur Internet. Développé par Educlan Asbl.
+autorisation Microsoft et n'envoie rien sur Internet. La base ProEco n'est ouverte
+qu'en lecture seule, avec le compte externe officiel fourni par Infodidac. Développé par Educlan Asbl.
 Aucune dépendance (Python 3.8+).
 
 Lancer : double-clic sur SchoolBot Relais ProEco (ou python schoolbot-relais-proeco.py)
@@ -16,7 +17,7 @@ IS_WIN = sys.platform.startswith("win")
 IS_MAC = sys.platform == "darwin"
 
 # Numéro de version : à augmenter à chaque nouvelle version, en même temps que la clé "relais" de version.json
-VERSION = "1.0"
+VERSION = "1.1"
 PORT = 8766
 DONATION_URL = "https://educlan.org/adhesion"
 SCHOOLBOT_URL = "https://schoolbot.be"
@@ -54,7 +55,7 @@ PRESETS = {
         "synonyms": {
             "nom": ("nom", "nom de famille", "lastname", "last name", "name", "naam", "nom complet"),
             "prenom": ("prenom", "first name", "firstname", "voornaam", "given name", "initials"),
-            "matricule": ("matricule", "numero national", "nis", "identification number", "code personne", "person code"),
+            "matricule": ("matricule", "matric", "numero national", "nis", "identification number", "code personne", "person code"),
             "email": ("email", "e mail", "adresse email", "courriel", "mail", "adresse electronique"),
             "classe": ("classe", "class", "groupe", "section", "klasse"),
             "fonction": ("fonction", "role", "qualite", "function", "statut", "hoedanigheid"),
@@ -71,7 +72,7 @@ PRESETS = {
         "synonyms": {
             "nom": ("nom", "nom de famille", "lastname", "last name", "name", "naam"),
             "prenom": ("prenom", "first name", "firstname", "voornaam", "given name"),
-            "matricule": ("matricule", "numero national", "nis", "identification number", "student number", "code student"),
+            "matricule": ("matricule", "matric", "numero national", "nis", "identification number", "student number", "code student"),
             "email": ("email", "e mail", "adresse email", "courriel", "mail"),
             "classe": ("classe", "class", "groupe", "section", "klasse"),
             "naissance": ("date de naissance", "birth date", "birthday", "geboortedatum", "naissance"),
@@ -349,6 +350,324 @@ def build_csv(headers, rows, mapping, preset):
     return "\ufeff" + out.getvalue(), out_headers
 
 
+# ---------- Base de données ProEco (Firebird) ----------
+# ProEco 4 range ses données dans des bases Firebird (.FDB). Infodidac prévoit un accès direct
+# officiel avec deux comptes par licence : IDD<licence>L (lecture) et IDD<licence>E (écriture),
+# dont le mot de passe est remis au chef d'établissement sur demande écrite.
+# Le relais n'utilise que le compte de lecture, dans une transaction en lecture seule.
+PROECO_FOLDERS = ("ProEco", "ProEcoF", "ProEco4", "PROECO", "Infodidac\\ProEco")
+FB_PORT = 3050
+FB_MAX_ROWS = 50000
+DB = {"con": None, "dsn": "", "user": "", "tables": []}
+DB_LOCK = threading.Lock()
+
+isc_dpb_version1, isc_dpb_user_name, isc_dpb_password, isc_dpb_lc_ctype = 1, 28, 29, 48
+# Transaction : version 3, lecture seule (8 ; l'écriture serait 9), read committed, sans attente
+TPB_READ_ONLY = bytes([3, 8, 15, 17, 7])
+SQL_TEXT, SQL_VARYING, SQL_BLOB, SQL_ARRAY = 452, 448, 520, 540
+
+
+def proeco_user(licence, write=False):
+    """Nom du compte Firebird externe d'une licence ProEco : IDD1008L en lecture."""
+    num = re.sub(r"\D", "", str(licence or ""))
+    if not num:
+        raise ValueError("Indiquez le numéro de licence ProEco (des chiffres).")
+    return "IDD%s%s" % (num, "E" if write else "L")
+
+
+def parse_serveur_txt(text):
+    """Lit serveur.txt (racine de ProEco) : Host et DirPrinc, lignes # ignorées."""
+    out = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        out[k.strip().lower()] = v.strip()
+    return {"host": out.get("host", ""), "dirprinc": out.get("dirprinc", "")}
+
+
+def make_dsn(host, path):
+    """Adresse d'une base : <Host>:<chemin sur le serveur>, ou le chemin seul sur le PC serveur."""
+    host = (host or "").strip()
+    return "%s:%s" % (host, path) if host and host.lower() not in ("localhost", "127.0.0.1") else path
+
+
+def list_fdb(root, depth=2):
+    found = []
+    base = root.rstrip("\\/")
+    for cur, dirs, files in os.walk(base):
+        if cur[len(base):].count(os.sep) >= depth:
+            dirs[:] = []
+        for f in files:
+            if f.lower().endswith(".fdb"):
+                found.append(os.path.join(cur, f))
+    return sorted(found)
+
+
+def find_proeco(extra=None):
+    """Repère les dossiers ProEco de ce PC, sans rien ouvrir d'autre que serveur.txt."""
+    roots = [extra] if extra else []
+    if IS_WIN:
+        for drive in "CDE":
+            roots += ["%s:\\%s" % (drive, n) for n in PROECO_FOLDERS]
+    out, seen = [], set()
+    for r in roots:
+        if not r or not os.path.isdir(r) or os.path.normcase(r) in seen:
+            continue
+        seen.add(os.path.normcase(r))
+        srv = {"host": "", "dirprinc": ""}
+        for name in os.listdir(r):
+            if name.lower() == "serveur.txt":
+                try:
+                    with open(os.path.join(r, name), "rb") as f:
+                        srv = parse_serveur_txt(decode_bytes(f.read())[0])
+                except OSError:
+                    pass
+        files = list_fdb(r)
+        bases = []
+        for f in files:
+            # Sur un poste client, la base est décrite par le chemin qu'elle a sur le serveur
+            rel = os.path.relpath(f, r)
+            target = os.path.join(srv["dirprinc"], rel) if srv["dirprinc"] else f
+            bases.append({"name": os.path.basename(f), "dsn": make_dsn(srv["host"], target)})
+        out.append({"path": r, "host": srv["host"] or "localhost", "dirprinc": srv["dirprinc"], "bases": bases})
+    return out
+
+
+def find_client():
+    """Bibliothèque cliente Firebird déjà installée par ProEco (aucun téléchargement)."""
+    cands = [os.environ.get("RELAIS_FBCLIENT", "")]
+    if IS_WIN:
+        import glob
+        pf = [os.environ.get("ProgramFiles", r"C:\Program Files"), os.environ.get("ProgramFiles(x86)", "")]
+        for p in pf:
+            if p:
+                cands += sorted(glob.glob(os.path.join(p, "Firebird", "*", "fbclient.dll")), reverse=True)
+                cands += sorted(glob.glob(os.path.join(p, "Firebird", "*", "bin", "fbclient.dll")), reverse=True)
+        win = os.environ.get("SystemRoot", r"C:\Windows")
+        cands += [os.path.join(win, "System32", n) for n in ("fbclient.dll", "gds32.dll")]
+    return [c for c in cands if c and os.path.isfile(c)]
+
+
+def port_open(host, port=FB_PORT, timeout=2.0):
+    import socket
+    try:
+        with socket.create_connection((host or "localhost", port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+class Firebird:
+    """Client Firebird minimal, en lecture seule, par-dessus la bibliothèque déjà installée."""
+
+    def __init__(self, dsn, user, password, lib_path=None):
+        import ctypes as C
+        self.C = C
+        libs = [lib_path] if lib_path else find_client()
+        if not libs:
+            raise RuntimeError("Bibliothèque Firebird introuvable sur ce PC (fbclient.dll). "
+                               "Lancez le relais sur un PC où ProEco est installé.")
+        self.lib, last = None, None
+        for path in libs:
+            try:
+                self.lib = (C.WinDLL if IS_WIN else C.CDLL)(path)
+                break
+            except OSError as e:  # typiquement : bibliothèque 32 bits avec un relais 64 bits
+                last = e
+        if self.lib is None:
+            raise RuntimeError("La bibliothèque Firebird trouvée n'est pas utilisable par ce programme "
+                               "(version 32 bits ?) : %s" % last)
+        self.status = (C.c_ssize_t * 20)()
+        self.db = C.c_uint(0)
+        self.tr = C.c_uint(0)
+        dpb = bytes([isc_dpb_version1])
+        for code, val in ((isc_dpb_user_name, user), (isc_dpb_password, password), (isc_dpb_lc_ctype, "NONE")):
+            b = val.encode("latin-1", "replace")[:255]
+            dpb += bytes([code, len(b)]) + b
+        name = dsn.encode("latin-1", "replace")
+        self._ok(self.lib.isc_attach_database(self.status, C.c_short(len(name)), name, C.byref(self.db),
+                                              C.c_short(len(dpb)), dpb))
+
+        class TEB(C.Structure):
+            _fields_ = [("db", C.POINTER(C.c_uint)), ("len", C.c_long), ("tpb", C.c_char_p)]
+        teb = TEB(C.pointer(self.db), len(TPB_READ_ONLY), TPB_READ_ONLY)
+        self._ok(self.lib.isc_start_multiple(self.status, C.byref(self.tr), C.c_short(1), C.byref(teb)))
+
+    def _ok(self, rc):
+        if not rc and not (self.status[0] == 1 and self.status[1]):
+            return
+        C = self.C
+        buf, msgs = C.create_string_buffer(512), []
+        vec = C.cast(self.status, C.POINTER(C.c_ssize_t))
+        pvec = C.pointer(vec)
+        interp = getattr(self.lib, "fb_interpret", None)
+        for _ in range(8):
+            n = interp(buf, C.c_uint(512), pvec) if interp else self.lib.isc_interprete(buf, pvec)
+            if not n:
+                break
+            msgs.append(buf.value.decode("latin-1", "replace"))
+        text = " ".join(msgs) or "erreur Firebird %s" % rc
+        if "user name and password" in text:
+            text = "Compte ou mot de passe refusé par ProEco. Vérifiez le numéro de licence et le mot de passe remis par Infodidac."
+        raise RuntimeError(text)
+
+    def query(self, sql, limit=FB_MAX_ROWS):
+        """Exécute une lecture et rend (colonnes, lignes) en texte. Les images et documents sont ignorés."""
+        C = self.C
+
+        class XSQLVAR(C.Structure):
+            _fields_ = [("sqltype", C.c_short), ("sqlscale", C.c_short), ("sqlsubtype", C.c_short),
+                        ("sqllen", C.c_short), ("sqldata", C.c_void_p), ("sqlind", C.POINTER(C.c_short)),
+                        ("sqlname_length", C.c_short), ("sqlname", C.c_char * 32),
+                        ("relname_length", C.c_short), ("relname", C.c_char * 32),
+                        ("ownname_length", C.c_short), ("ownname", C.c_char * 32),
+                        ("aliasname_length", C.c_short), ("aliasname", C.c_char * 32)]
+
+        def sqlda(n):
+            class XSQLDA(C.Structure):
+                _fields_ = [("version", C.c_short), ("sqldaid", C.c_char * 8), ("sqldabc", C.c_int),
+                            ("sqln", C.c_short), ("sqld", C.c_short), ("sqlvar", XSQLVAR * n)]
+            d = XSQLDA()
+            d.version, d.sqln = 1, n
+            return d
+
+        stmt = C.c_uint(0)
+        self._ok(self.lib.isc_dsql_allocate_statement(self.status, C.byref(self.db), C.byref(stmt)))
+        try:
+            q = sql.encode("latin-1", "replace")
+            da = sqlda(1)
+            self._ok(self.lib.isc_dsql_prepare(self.status, C.byref(self.tr), C.byref(stmt), C.c_ushort(len(q)), q,
+                                               C.c_ushort(3), C.byref(da)))
+            if da.sqld > da.sqln:
+                da = sqlda(da.sqld)
+                self._ok(self.lib.isc_dsql_describe(self.status, C.byref(stmt), C.c_ushort(1), C.byref(da)))
+            n = da.sqld
+            names, bufs, inds, skip = [], [], [], []
+            for i in range(n):
+                v = da.sqlvar[i]
+                names.append((v.aliasname[:v.aliasname_length] or v.sqlname[:v.sqlname_length]).decode("latin-1").strip())
+                base = v.sqltype & ~1
+                skip.append(base in (SQL_BLOB, SQL_ARRAY))
+                if not skip[-1]:
+                    # Tout est demandé à Firebird sous forme de texte : dates, nombres, codes
+                    if base not in (SQL_TEXT, SQL_VARYING):
+                        v.sqllen = 64
+                    v.sqltype = SQL_VARYING + 1
+                buf = C.create_string_buffer(max(v.sqllen, 8) + 2)
+                ind = C.c_short(0)
+                v.sqldata = C.cast(buf, C.c_void_p)
+                v.sqlind = C.pointer(ind)
+                bufs.append(buf)
+                inds.append(ind)
+            self._ok(self.lib.isc_dsql_execute(self.status, C.byref(self.tr), C.byref(stmt), C.c_ushort(1), None))
+            rows = []
+            while len(rows) < limit:
+                rc = self.lib.isc_dsql_fetch(self.status, C.byref(stmt), C.c_ushort(1), C.byref(da))
+                if rc == 100:
+                    break
+                self._ok(rc)
+                row = []
+                for i in range(n):
+                    if skip[i] or inds[i].value < 0:
+                        row.append("")
+                        continue
+                    raw = bufs[i].raw
+                    ln = int.from_bytes(raw[:2], "little")
+                    row.append(decode_bytes(raw[2:2 + ln])[0].strip())
+                rows.append(row)
+            return names, rows
+        finally:
+            self.lib.isc_dsql_free_statement(self.status, C.byref(stmt), C.c_ushort(2))
+
+    def close(self):
+        try:
+            if self.tr.value:
+                self.lib.isc_rollback_transaction(self.status, self.C.byref(self.tr))
+            if self.db.value:
+                self.lib.isc_detach_database(self.status, self.C.byref(self.db))
+        except Exception:
+            pass
+
+
+FB_TYPES = {7: "nombre", 8: "nombre", 16: "nombre", 10: "nombre", 27: "nombre", 12: "date",
+            13: "heure", 35: "date et heure", 14: "texte", 37: "texte", 261: "document ou image", 23: "oui/non"}
+
+
+def db_schema(con, counts=True):
+    """Plan de la base : tables, colonnes et nombre de lignes. Aucune donnée d'élève n'est lue."""
+    _, rows = con.query(
+        "SELECT rf.RDB$RELATION_NAME, rf.RDB$FIELD_NAME, f.RDB$FIELD_TYPE, f.RDB$FIELD_LENGTH "
+        "FROM RDB$RELATION_FIELDS rf "
+        "JOIN RDB$RELATIONS r ON r.RDB$RELATION_NAME = rf.RDB$RELATION_NAME "
+        "JOIN RDB$FIELDS f ON f.RDB$FIELD_NAME = rf.RDB$FIELD_SOURCE "
+        "WHERE COALESCE(r.RDB$SYSTEM_FLAG, 0) = 0 AND r.RDB$VIEW_BLR IS NULL "
+        "ORDER BY rf.RDB$RELATION_NAME, rf.RDB$FIELD_POSITION", limit=200000)
+    tables = {}
+    for t, col, typ, ln in rows:
+        kind = FB_TYPES.get(int(typ or 0), "autre")
+        if kind == "texte" and ln:
+            kind = "texte (%s)" % ln
+        tables.setdefault(t, {"name": t, "columns": [], "rows": None})["columns"].append({"name": col, "type": kind})
+    out = list(tables.values())
+    if counts:
+        for t in out:
+            try:
+                t["rows"] = int(con.query('SELECT COUNT(*) FROM "%s"' % t["name"])[1][0][0])
+            except Exception:
+                t["rows"] = None
+    return out
+
+
+def schema_report(dsn, user, tables):
+    """Texte à transmettre pour régler les correspondances : noms de tables et de colonnes uniquement."""
+    lines = ["SchoolBot Relais ProEco %s - plan de la base ProEco" % VERSION,
+             "Base : %s" % os.path.basename(dsn.replace("\\", "/")),
+             "Compte : %s (lecture seule)" % user,
+             "Ce fichier ne contient que des noms de tables et de colonnes, aucune donnée d'élève ou d'enseignant.", ""]
+    for t in tables:
+        lines.append("[%s] %s ligne(s)" % (t["name"], "?" if t["rows"] is None else t["rows"]))
+        lines += ["  - %s : %s" % (c["name"], c["type"]) for c in t["columns"]]
+        lines.append("")
+    return "\r\n".join(lines)
+
+
+def db_connect(dsn, licence, password, lib_path=None):
+    """Ouvre la base avec le compte de lecture de la licence. Le mot de passe n'est jamais enregistré."""
+    dsn = (dsn or "").strip()
+    if not dsn:
+        raise ValueError("Indiquez la base ProEco à ouvrir.")
+    if not password:
+        raise ValueError("Indiquez le mot de passe remis par Infodidac.")
+    user = proeco_user(licence)
+    with DB_LOCK:
+        if DB["con"]:
+            DB["con"].close()
+            DB.update(con=None, tables=[])
+        con = Firebird(dsn, user, password, lib_path)
+        try:
+            tables = db_schema(con)
+        except Exception:
+            con.close()
+            raise
+        DB.update(con=con, dsn=dsn, user=user, tables=tables)
+    return {"dsn": dsn, "user": user,
+            "tables": [{"name": t["name"], "columns": len(t["columns"]), "rows": t["rows"]} for t in tables]}
+
+
+def db_table(name):
+    """Lit une table entière. Le nom doit être l'un de ceux du plan de la base."""
+    if not DB["con"]:
+        raise RuntimeError("Connectez-vous d'abord à la base ProEco.")
+    t = next((t for t in DB["tables"] if t["name"] == name), None)
+    if not t:
+        raise ValueError("Table inconnue dans cette base.")
+    cols = [c["name"] for c in t["columns"] if c["type"] != "document ou image"]
+    with DB_LOCK:
+        return DB["con"].query('SELECT %s FROM "%s"' % (", ".join('"%s"' % c for c in cols), name))
+
+
 # ---------- État et mise à jour ----------
 def load_state():
     try:
@@ -458,6 +777,12 @@ td b{font-weight:600}
 select{font:inherit;padding:8px 10px;border:1px solid var(--bd);border-radius:10px;background:#fff;color:var(--fg);width:100%}
 select:focus{outline:2px solid rgba(37,99,235,.35);border-color:var(--ac)}
 #fmt{width:auto;min-width:250px}
+.dbform{display:grid;grid-template-columns:2fr 1fr 1fr auto;gap:12px;align-items:end;margin:14px 0 4px}
+.dbform label{font-size:12px;color:var(--mut);font-weight:600}
+.dbform input{display:block;width:100%;margin-top:4px;font:inherit;padding:8px 10px;border:1px solid var(--bd);border-radius:10px;background:#fff;color:var(--fg)}
+.dbform input:focus{outline:2px solid rgba(37,99,235,.35);border-color:var(--ac)}
+#dbbody button{padding:5px 12px;font-size:13px}
+@media(max-width:800px){.dbform{grid-template-columns:1fr}}
 .stats{display:flex;flex-wrap:wrap;gap:10px;margin-bottom:12px}
 .stat{flex:1;min-width:130px;padding:12px 14px;border-radius:14px;background:#fbfaf7;border:1px solid var(--bd)}
 .stat b{display:block;font-size:22px}.stat span{color:var(--mut);font-size:12px}
@@ -482,7 +807,19 @@ select:focus{outline:2px solid rgba(37,99,235,.35);border-color:var(--ac)}
 <section class="panel"><div class="label">2 · TYPE DE LISTE</div>
 <div class="chips" id="datasets"></div></section>
 
-<section class="panel"><div class="label">3 · FICHIER À LIRE</div>
+<section class="panel"><div class="label">3 · DONNÉES À LIRE</div>
+<h2>Directement dans la base ProEco</h2>
+<p id="dbmsg">Recherche de ProEco sur ce PC…</p>
+<div class="dbform">
+<label>Base ProEco<input id="dbdsn" list="dblist" placeholder="SERVEUR:C:/ProEco/DataFB/ETUD.FDB" autocomplete="off"><datalist id="dblist"></datalist></label>
+<label>Numéro de licence ProEco<input id="dblic" inputmode="numeric" placeholder="1008" autocomplete="off"></label>
+<label>Mot de passe Infodidac<input id="dbpwd" type="password" autocomplete="off"></label>
+<button id="dbbtn" onclick="dbConnect()">Se connecter en lecture seule</button>
+</div>
+<p class="note">Le relais ouvre la base avec le compte de lecture de votre licence : il ne peut rien y modifier. Le mot de passe n'est pas enregistré. Ce mot de passe se demande à Infodidac avec le formulaire « Demande des codes d'accès », signé par la direction.</p>
+<div id="dbtables" hidden><table><thead><tr><th>Table ProEco</th><th>Colonnes</th><th>Lignes</th><th></th></tr></thead><tbody id="dbbody"></tbody></table>
+<div class="row" style="margin-top:12px"><button class="g" onclick="dbReport()">Télécharger le plan de la base</button><span class="note">Noms de tables et de colonnes uniquement, sans aucune donnée.</span></div></div>
+<h2 style="margin-top:22px">Ou depuis un fichier</h2>
 <input type="file" id="file" accept=".csv,.tsv,.txt,.xlsx">
 <p class="note" id="filemsg">Formats acceptés : .csv, .tsv, .xlsx. Un fichier .xls doit d'abord être enregistré en .xlsx ou en .csv.</p></section>
 
@@ -511,6 +848,7 @@ async function boot(){
     `<div class="chip${k===info.preset?' on':''}" data-k="${k}"><b>${p.label}</b><small>${p.hint}</small></div>`).join('');
   document.querySelectorAll('#datasets .chip').forEach(c=>c.onclick=()=>setPreset(c.dataset.k));
   applyDirection();
+  dbScan();
   fetch('/api/update').then(r=>r.json()).then(u=>{
     if(u.available)$('#upd').style.display='block',$('#upd').innerHTML='Une nouvelle version est disponible ('+u.latest+'). <a href="'+u.url+'">La télécharger</a>';
   }).catch(()=>{});
@@ -557,6 +895,52 @@ $('#file').addEventListener('change',async e=>{
   }
 });
 
+const esc=t=>String(t==null?'':t).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+
+async function dbScan(){
+  try{
+    const d=await j('/api/proeco/scan');
+    const bases=d.folders.flatMap(f=>f.bases);
+    $('#dblist').innerHTML=bases.map(b=>`<option value="${esc(b.dsn)}">`).join('');
+    if(bases.length && !$('#dbdsn').value){const e=bases.find(b=>b.name.toUpperCase()==='ETUD.FDB')||bases[0];$('#dbdsn').value=e.dsn;}
+    let m = d.folders.length ? 'ProEco trouvé dans '+d.folders.map(f=>f.path).join(', ')+' ('+bases.length+' base'+(bases.length>1?'s':'')+').' : "ProEco n'a pas été trouvé automatiquement sur ce PC : indiquez l'adresse de la base.";
+    if(!d.client) m+=" La bibliothèque Firebird de ProEco est absente de ce PC : lancez le relais sur un poste où ProEco fonctionne.";
+    $('#dbmsg').textContent=m;
+  }catch(e){ $('#dbmsg').textContent=e.message; }
+}
+
+async function dbConnect(){
+  const b=$('#dbbtn'); b.disabled=true; $('#dbmsg').textContent='Connexion à ProEco…';
+  try{
+    const d=await j('/api/proeco/connect',{method:'POST',body:JSON.stringify({dsn:$('#dbdsn').value,licence:$('#dblic').value,password:$('#dbpwd').value})});
+    $('#dbpwd').value='';
+    $('#dbmsg').textContent='Connecté à '+d.dsn+' avec le compte '+d.user+' (lecture seule) : '+d.tables.length+' tables.';
+    $('#dbbody').innerHTML=d.tables.map(t=>`<tr><td><b>${esc(t.name)}</b></td><td>${t.columns}</td><td>${t.rows==null?'?':t.rows}</td><td><button class="g" data-t="${esc(t.name)}">Lire</button></td></tr>`).join('');
+    document.querySelectorAll('#dbbody button').forEach(x=>x.onclick=()=>dbRead(x.dataset.t));
+    $('#dbtables').hidden=false;
+  }catch(e){ $('#dbmsg').textContent=e.message; }
+  b.disabled=false;
+}
+
+async function dbRead(name){
+  $('#filemsg').textContent='Lecture de la table '+name+'…';
+  try{
+    table=await j('/api/proeco/table',{method:'POST',body:JSON.stringify({table:name})});
+    render();
+    $('#filemsg').textContent='Table lue dans ProEco : '+table.name+' ('+table.rows+' lignes).';
+    $('#mappanel').scrollIntoView({behavior:'smooth'});
+  }catch(e){ $('#filemsg').textContent=e.message; }
+}
+
+async function dbReport(){
+  try{
+    const d=await j('/api/proeco/report',{method:'POST',body:'{}'});
+    const a=document.createElement('a');
+    a.href=URL.createObjectURL(new Blob([d.text],{type:'text/plain;charset=utf-8'}));
+    a.download=d.filename; a.click(); URL.revokeObjectURL(a.href);
+  }catch(e){ $('#dbmsg').textContent=e.message; }
+}
+
 function roleOptions(sel){
   return Object.entries(info.roles).map(([k,v])=>`<option value="${k}"${k===sel?' selected':''}>${v}</option>`).join('');
 }
@@ -565,7 +949,7 @@ function render(){
   if(!table) return;
   $('#mappanel').hidden=false; $('#checkpanel').hidden=false; $('#exportrow').hidden=false;
   $('#mapbody').innerHTML=table.headers.map((h,i)=>
-    `<tr><td><b>${h}</b></td><td><select data-i="${i}">${roleOptions(table.mapping[i])}</select></td></tr>`).join('');
+    `<tr><td><b>${esc(h)}</b></td><td><select data-i="${i}">${roleOptions(table.mapping[i])}</select></td></tr>`).join('');
   document.querySelectorAll('#mapbody select').forEach(s=>s.onchange=()=>{table.mapping[+s.dataset.i]=s.value;check();});
   check();
 }
@@ -632,6 +1016,9 @@ class H(BaseHTTPRequestHandler):
                                "direction": TABLE["direction"]})
         if self.path == "/api/update":
             return self.reply(check_update())
+        if self.path == "/api/proeco/scan":
+            return self.reply({"folders": find_proeco(), "client": bool(find_client()),
+                               "connected": bool(DB["con"])})
         self.reply({"error": "not found"}, 404)
 
     def do_POST(self):
@@ -656,6 +1043,21 @@ class H(BaseHTTPRequestHandler):
                     return self.reply({"error": "Fichier trop volumineux (limite 40 Mo)."}, 413)
                 name = urllib.parse.unquote(self.headers.get("X-File-Name", "fichier"))
                 headers, rows = read_table(raw, name)
+                preset = TABLE["preset"] or load_state().get("preset", "enseignants")
+                TABLE.update(name=name, headers=headers, rows=rows, preset=preset,
+                             mapping=guess_roles(headers, preset))
+                return self.reply({"name": name, "headers": headers, "rows": len(rows),
+                                   "mapping": TABLE["mapping"], "preset": preset})
+            if self.path == "/api/proeco/connect":
+                return self.reply(db_connect(p.get("dsn"), p.get("licence"), p.get("password")))
+            if self.path == "/api/proeco/report":
+                if not DB["con"]:
+                    return self.reply({"error": "Connectez-vous d'abord à la base ProEco."}, 400)
+                return self.reply({"text": schema_report(DB["dsn"], DB["user"], DB["tables"]),
+                                   "filename": "plan-base-proeco.txt"})
+            if self.path == "/api/proeco/table":
+                headers, rows = db_table(p.get("table"))
+                name = "ProEco-%s" % p.get("table")
                 preset = TABLE["preset"] or load_state().get("preset", "enseignants")
                 TABLE.update(name=name, headers=headers, rows=rows, preset=preset,
                              mapping=guess_roles(headers, preset))

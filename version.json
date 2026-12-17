@@ -2,7 +2,7 @@
   "version": "1.17",
   "notes": "Traçabilité des réponses : copie dans les messages envoyés, mail reçu marqué comme répondu et suivi local conservé après fermeture.",
   "relais": {
-    "version": "1.0",
-    "notes": "Première version du Relais ProEco : lecture d'un fichier ProEco ou SchoolBot, contrôle des colonnes, export CSV ou Excel."
+    "version": "1.1",
+    "notes": "Lecture directe de la base ProEco 4 (Firebird) en lecture seule avec le compte externe officiel, plan de la base téléchargeable, puis contrôle et export comme pour un fichier."
   }
 }

@@ -44,3 +44,13 @@
 - [ ] Vérifier les possibilités d'import ProEco 4 pour les données visées — attend Pascal et un environnement de test.
 - [ ] Automatiser le traitement après export manuel sans annoncer une synchronisation intégrale — attend le fichier d'attributions anonymisé et un accès SchoolBot de test.
 - [ ] Valider les échanges authentifiés avec SchoolBot, les identifiants de rapprochement et les règles de conflits avant toute mise à jour automatique — attend les formats réels et l'accès de test.
+
+### Échange base à base (demande de Pascal, 17/12)
+- [x] Trouver le mode d'accès officiel à la base ProEco 4 : Firebird, comptes externes IDD<licence>L / E remis par Infodidac sur formulaire.
+- [x] Relais 1.1 : connexion directe à la base ProEco en lecture seule, plan de la base téléchargeable, lecture d'une table puis contrôle et export (32 tests OK, essai réel sur une base Firebird fictive).
+- [ ] Formulaire Infodidac « Demande des codes d'accès » signé par la direction et envoyé — attend Pascal / l'école.
+- [ ] Premier essai sur un PC ProEco réel (Firebird 2.5, bibliothèque 32 ou 64 bits) et envoi du plan de la base — attend le mot de passe Infodidac.
+- [ ] Régler les correspondances élèves / enseignants / classes / attributions sur les vraies tables — attend le plan de la base.
+- [ ] Envoi direct vers la base SchoolBot.be en un clic (clé d'école, point de réception existant à essayer et à compléter pour classes et attributions) — à faire dans le projet SchoolBot.be et dans le relais.
+- [ ] Retour SchoolBot → base ProEco (compte d'écriture) — seulement après accord explicite de Pascal et essai sur une copie de ProEco.
+

@@ -23,4 +23,6 @@
 ## SchoolBot Relais ProEco
 
 - Build the ProEco import/export relay as a separate desktop program with its own entry point and icon, never as a SchoolBot Mail tab; it must not access mailboxes or reuse their credentials, so schools can install it without Microsoft authorization.
-- The relay must stay dependency-free (Python standard library only) like SchoolBot Mail, and work only on the file the user drops into it.
+- The relay must stay dependency-free (Python standard library only) like SchoolBot Mail; its only data sources are the file the user drops into it and the school's own ProEco database.
+- ProEco 4 stores its data in Firebird `.FDB` databases; reach them through ctypes on the `fbclient.dll` ProEco already installed, with Infodidac's official external accounts (`IDD<licence>L` read, `IDD<licence>E` write, charset NONE, dialect 3), never by parsing files or bundling a driver, so the relay stays a supported, dependency-free client.
+- Open ProEco only with the read account inside a read-only transaction, and never store its password; writing into ProEco needs an explicit decision from Pascal first, because the write account bypasses every ProEco access right.
